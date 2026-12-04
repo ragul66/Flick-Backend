@@ -16,6 +16,7 @@ It only runs SELECT queries; nothing is written.
     python audit_identity_spellings.py            # uses DATABASE_URL from .env
 """
 
+
 import asyncio
 from collections import Counter
 
