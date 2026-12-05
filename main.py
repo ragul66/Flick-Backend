@@ -68,7 +68,7 @@ RENDER_EXTERNAL_URL = (
     os.getenv("SERVER_PUBLIC_URL")
     or (f"https://{_RAILWAY_DOMAIN}" if _RAILWAY_DOMAIN else "")
     or os.getenv("RENDER_EXTERNAL_URL")
-    or "https://pocket-backend-production-0fa43272.up.railway.app"
+    or "https://pocket-backend-production-e8ee10fd.up.railway.app"
 ).strip().rstrip("/")
 
 
