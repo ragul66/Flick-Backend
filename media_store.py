@@ -1,5 +1,5 @@
 """
-Uploaded photos and voice notes.
+Uploaded photos, videos, voice notes and documents.
 
 Where files live:
 - Cloudflare R2 (object storage, free up to 10 GB) when the R2_* variables are set. The database
@@ -13,6 +13,12 @@ GET /uploads/{kind}/{name}   (same URLs as before, so existing messages and both
   2. otherwise from the database copy, if there is one (files from before R2)
   3. otherwise from R2 (and the cache is filled again)
   4. 404 when none of them has it; names without a database record never reach R2
+  Videos, and documents over 10 MB, in R2 are not passed through this server: the answer is a
+  redirect to a short-lived signed R2 link, which also lets video players jump around (byte ranges).
+
+View once: photos and videos sent as "view once" are named once_<random>.<ext>. They are never
+cached (Cache-Control: no-store) and are deleted everywhere (R2, database, disk cache) as soon as
+the receiver has opened them (message_routes: POST /api/messages/{id}/view-once/opened).
 
 R2 settings (Render: Environment; locally: .env):
   R2_ACCOUNT_ID         the id in your Cloudflare dashboard URL (dash.cloudflare.com/<id>/...)
@@ -26,11 +32,12 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import uuid
-from typing import Optional
+from typing import BinaryIO, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response
 
 from database import async_session_factory
 from models import MediaFile
@@ -40,7 +47,7 @@ logger = logging.getLogger("Media")
 router = APIRouter(tags=["media"])
 
 UPLOAD_ROOT = "uploads"
-KINDS = {"images", "audio", "documents"}
+KINDS = {"images", "videos", "audio", "documents"}
 # Documents are downloaded, never shown by the browser (an uploaded .html or .svg must not run
 # as a page of this site); only PDFs open in the browser's viewer
 INLINE_DOCUMENT_EXTS = {"pdf"}
@@ -54,7 +61,22 @@ CONTENT_TYPES = {
     "heic": "image/heic",
     "m4a": "audio/mp4",
     "pdf": "application/pdf",
+    "mp4": "video/mp4",
+    "mov": "video/quicktime",
+    "m4v": "video/x-m4v",
+    "3gp": "video/3gpp",
+    "webm": "video/webm",
+    "mkv": "video/x-matroska",
 }
+# View-once photos / videos: once_<random>.<ext> (see the top of this file)
+VIEW_ONCE_PREFIX = "once_"
+VIEW_ONCE_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+# Bigger files in R2 are handed out as signed R2 links instead of passing through this server
+# (videos always: players need byte ranges). The links work for this long.
+PASS_THROUGH_MAX_BYTES = 10 * 1024 * 1024
+SIGNED_LINK_SECONDS = 3600
+# Uploads bigger than this aren't kept in the server's disk cache while R2 has them
+CACHE_MAX_BYTES = 10 * 1024 * 1024
 # Names are random, so a file never changes: browsers may keep it
 CACHE_HEADERS = {
     "Cache-Control": "public, max-age=31536000, immutable",
@@ -128,7 +150,7 @@ async def r2_put(kind: str, name: str, data: bytes, content_type: str) -> None:
         Key=_r2_key(kind, name),
         Body=data,
         ContentType=content_type,
-        CacheControl=CACHE_HEADERS["Cache-Control"],
+        CacheControl=headers_for(kind, name)["Cache-Control"],  # view-once files: no-store
     )
 
 
@@ -142,6 +164,35 @@ async def r2_get(kind: str, name: str) -> Optional[bytes]:
         return obj["Body"].read()
 
     return await asyncio.to_thread(fetch)
+
+
+async def r2_put_file(kind: str, name: str, fileobj: BinaryIO, content_type: str, cache_control: str) -> None:
+    """Uploads a file object in parts (boto3 multipart), so a 100 MB video is never all in memory."""
+    fileobj.seek(0)
+    await asyncio.to_thread(
+        _r2_client.upload_fileobj,
+        fileobj,
+        R2_BUCKET,
+        _r2_key(kind, name),
+        ExtraArgs={"ContentType": content_type, "CacheControl": cache_control},
+    )
+
+
+async def r2_delete(kind: str, name: str) -> None:
+    await asyncio.to_thread(_r2_client.delete_object, Bucket=R2_BUCKET, Key=_r2_key(kind, name))
+
+
+def r2_signed_link(kind: str, name: str, content_type: str, headers: dict) -> str:
+    """A link straight to the file in R2, valid for SIGNED_LINK_SECONDS, with this site's headers."""
+    params = {
+        "Bucket": R2_BUCKET,
+        "Key": _r2_key(kind, name),
+        "ResponseContentType": content_type,
+        "ResponseCacheControl": headers.get("Cache-Control", CACHE_HEADERS["Cache-Control"]),
+    }
+    if headers.get("Content-Disposition"):
+        params["ResponseContentDisposition"] = headers["Content-Disposition"]
+    return _r2_client.generate_presigned_url("get_object", Params=params, ExpiresIn=SIGNED_LINK_SECONDS)
 
 
 async def r2_size(kind: str, name: str) -> Optional[int]:
@@ -158,9 +209,27 @@ async def r2_size(kind: str, name: str) -> Optional[int]:
 # -----------------------------------------------------------------------------
 # Saving and serving
 # -----------------------------------------------------------------------------
-def new_name(prefix: str, ext: str) -> str:
-    """photo_<128 random bits>.jpg: unguessable, so a link can't be found by trying names."""
-    return f"{prefix}_{uuid.uuid4().hex}.{ext}"
+def new_name(prefix: str, ext: str, view_once: bool = False) -> str:
+    """
+    photo_<128 random bits>.jpg: unguessable, so a link can't be found by trying names.
+    View once: once_<random>.jpg (never cached, deleted once opened).
+    """
+    return f"{VIEW_ONCE_PREFIX if view_once else prefix + '_'}{uuid.uuid4().hex}.{ext}"
+
+
+def is_view_once_name(name: str) -> bool:
+    return str(name or "").startswith(VIEW_ONCE_PREFIX)
+
+
+_MEDIA_URL_RE = re.compile(r"/uploads/(images|videos|audio|documents)/([A-Za-z0-9_.-]{1,120})(?:[?#].*)?$")
+
+
+def media_ref(url: str) -> Optional[Tuple[str, str]]:
+    """(kind, name) of a /uploads/... address (absolute or not), or None."""
+    m = _MEDIA_URL_RE.search(str(url or ""))
+    if not m or m.group(2).startswith("."):
+        return None
+    return m.group(1), m.group(2)
 
 
 def document_name(original: str) -> str:
@@ -180,6 +249,8 @@ def document_name(original: str) -> str:
 
 
 def headers_for(kind: str, name: str) -> dict:
+    if is_view_once_name(name):
+        return VIEW_ONCE_HEADERS
     if kind != "documents":
         return CACHE_HEADERS
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
@@ -230,6 +301,81 @@ async def save_media(kind: str, name: str, data: bytes, owner_id: Optional[str])
     return f"/{UPLOAD_ROOT}/{kind}/{name}"
 
 
+async def save_media_file(kind: str, name: str, fileobj: BinaryIO, size: int, owner_id: Optional[str]) -> str:
+    """
+    Like save_media, for big files (videos, documents up to 100 MB) that the upload left in a file
+    on disk: R2 gets it in parts, so the whole file is never in memory (except when R2 isn't set
+    up, or failed: then the database keeps it, as for every other upload). Returns its path.
+    """
+    content_type = media_type_for(kind, name)
+    stored = b""  # an empty database copy means "the file is in R2"
+    if r2_enabled():
+        try:
+            await r2_put_file(kind, name, fileobj, content_type, headers_for(kind, name)["Cache-Control"])
+        except Exception as e:
+            logger.error("R2 upload failed for %s (%s); keeping it in the database", name, e)
+            fileobj.seek(0)
+            stored = fileobj.read()
+    else:
+        fileobj.seek(0)
+        stored = fileobj.read()
+    async with async_session_factory() as db:
+        db.add(MediaFile(
+            name=name, kind=kind, content_type=content_type,
+            size=size, data=stored, owner_id=owner_id,
+        ))
+        await db.commit()
+    # The disk cache is for files served by this server; big ones in R2 are fetched from R2
+    if stored or size <= CACHE_MAX_BYTES:
+        try:
+            fileobj.seek(0)
+            with open(_cache_path(kind, name), "wb") as f:
+                shutil.copyfileobj(fileobj, f, 1024 * 1024)
+        except OSError as e:
+            logger.debug("Media cache write failed for %s: %s", name, e)
+    return f"/{UPLOAD_ROOT}/{kind}/{name}"
+
+
+async def delete_media(kind: str, name: str) -> None:
+    """Removes a file everywhere: the disk cache, the database record (and copy) and R2."""
+    if kind not in KINDS or not NAME_RE.match(name) or name.startswith("."):
+        return
+    try:
+        os.remove(_cache_path(kind, name))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning("Couldn't remove cached %s: %s", name, e)
+    async with async_session_factory() as db:
+        row = await db.get(MediaFile, name)
+        if row is not None and row.kind == kind:
+            await db.delete(row)
+            await db.commit()
+    if r2_enabled():
+        try:
+            await r2_delete(kind, name)
+        except Exception as e:
+            logger.error("R2 delete failed for %s: %s", name, e)
+
+
+async def delete_view_once_media(url: str, owner_id: str) -> bool:
+    """
+    Deletes the file of an opened view-once photo / video. Only view-once files uploaded by the
+    message's sender: a message can't point at someone else's file to get it deleted.
+    Returns whether a file was deleted.
+    """
+    ref = media_ref(url)
+    if not ref or ref[0] not in ("images", "videos") or not is_view_once_name(ref[1]):
+        return False
+    kind, name = ref
+    async with async_session_factory() as db:
+        row = await db.get(MediaFile, name)
+    if row is None or row.kind != kind or not owner_id or row.owner_id != owner_id:
+        return False
+    await delete_media(kind, name)
+    return True
+
+
 @router.get("/uploads/{kind}/{name}")
 async def serve_media(kind: str, name: str):
     if kind not in KINDS or not NAME_RE.match(name) or name.startswith("."):
@@ -246,6 +392,15 @@ async def serve_media(kind: str, name: str):
     if row is None or row.kind != kind:
         raise HTTPException(status_code=404, detail="Not found")
     data = row.data or None
+    if data is None and r2_enabled() and (kind == "videos" or (row.size or 0) > PASS_THROUGH_MAX_BYTES):
+        # Straight from R2: nothing this big passes through the server, and players can seek
+        content_type = media_type if kind == "documents" else (row.content_type or media_type)
+        try:
+            link = r2_signed_link(kind, name, content_type, headers)
+        except Exception as e:
+            logger.error("R2 link failed for %s: %s", name, e)
+            raise HTTPException(status_code=503, detail="Media temporarily unavailable")
+        return RedirectResponse(link, status_code=302, headers={"Cache-Control": "no-store"})
     if data is None and r2_enabled():
         try:
             data = await r2_get(kind, name)
@@ -255,6 +410,9 @@ async def serve_media(kind: str, name: str):
     if data is None:
         raise HTTPException(status_code=404, detail="Not found")
     _write_cache(kind, name, data)
+    if kind == "videos" and os.path.isfile(path):
+        # From the cache file: answers byte-range requests, which video players need
+        return FileResponse(path, media_type=row.content_type or media_type, headers=headers)
     return Response(
         content=data, media_type=media_type if kind == "documents" else (row.content_type or media_type), headers=headers
     )

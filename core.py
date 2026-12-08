@@ -55,14 +55,21 @@ OTP_MAX_SENDS_PER_IP_PER_HOUR = int(os.getenv("OTP_MAX_SENDS_PER_IP_PER_HOUR", "
 
 # Other per-user limits (429 when exceeded)
 PROFILE_LOOKUPS_PER_HOUR = 120   # GET /api/users/{number}: enough for normal use, too few to scan numbers
-UPLOADS_PER_HOUR = 60            # photos + voice notes
+UPLOADS_PER_HOUR = 60            # photos, videos, voice notes and documents
 # Largest request body accepted at all (a 10 MB upload is ~13.4 MB as base64 + JSON overhead)
 MAX_REQUEST_BODY_BYTES = 15 * 1024 * 1024
-# Documents (any file, like WhatsApp): up to 20 MB, sent as a normal file upload (multipart, no
-# base64), so the request is only a little bigger than the file
-MAX_DOCUMENT_BYTES = 20 * 1024 * 1024
+# Documents (any file: PDF, Word, PowerPoint, Excel, zip, ...) and videos: up to 100 MB each, sent
+# as a normal file upload (multipart, no base64), so the request is only a little bigger than the
+# file. Stored without holding the whole file in memory (media_store.save_media_file).
+MAX_DOCUMENT_BYTES = 100 * 1024 * 1024
 DOCUMENT_UPLOAD_PATH = "/api/upload/document"
 MAX_DOCUMENT_REQUEST_BYTES = MAX_DOCUMENT_BYTES + 512 * 1024
+MAX_VIDEO_BYTES = 100 * 1024 * 1024
+VIDEO_UPLOAD_PATH = "/api/upload/video"
+MAX_VIDEO_REQUEST_BYTES = MAX_VIDEO_BYTES + 512 * 1024
+ALLOWED_VIDEO_EXTS = {"mp4", "mov", "m4v", "3gp", "webm", "mkv"}
+# Shown in "too large" answers
+MAX_LARGE_FILE_LABEL = "100 MB"
 # Longest base64 string that can decode to MAX_UPLOAD_BYTES (4 chars per 3 bytes, plus padding)
 MAX_UPLOAD_BASE64_CHARS = ((MAX_UPLOAD_BYTES + 2) // 3) * 4
 

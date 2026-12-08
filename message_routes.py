@@ -1,10 +1,11 @@
-"""One-to-one messages: history, send, edit, delete."""
+"""One-to-one messages: history, send, edit, delete, view-once photos / videos."""
 
+import json
 import logging
 
 from pydantic import BaseModel, Field
 from typing import List, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 from fastapi import Depends, HTTPException
@@ -19,6 +20,7 @@ from identity import id_forms
 from database import get_db
 from models import Device, Message, User
 import devices
+import media_store
 from schemas import (
     EditMessageRequest,
     SendMessageRequest,
@@ -285,10 +287,14 @@ async def delete_message(
     if for_everyone and is_sender:
         receiver_id = msg.receiver_id
         sender_id = msg.sender_id
+        once = _view_once_meta(msg)
         await reactions.delete_reactions(db, message_id)
         await devices.forget_message(db, message_id)  # nobody has to get it any more
         await db.delete(msg)
         await db.commit()
+        if once and not once.get("opened"):
+            # A view-once photo / video taken back before it was opened: its file goes too
+            await media_store.delete_view_once_media(once.get("media_url") or once.get("uri"), owner_id=sender_id)
 
         try:
             await record_conversation_change(db, user_id=sender_id, peer_id=receiver_id, action="updated")
@@ -326,3 +332,61 @@ async def delete_message(
         }})
 
     return {"status": "success", "message_id": message_id, "deleted": True}
+
+
+# -----------------------------------------------------------------------------
+# View once (photos and videos)
+# -----------------------------------------------------------------------------
+def _stored_extras(msg: Message) -> Optional[dict]:
+    """The message's stored {"reply_to", "metadata"} (see Message.to_dict), or None."""
+    try:
+        extra = json.loads(msg.reply_to) if msg.reply_to else None
+    except (TypeError, ValueError):
+        return None
+    if isinstance(extra, dict) and ("metadata" in extra or "reply_to" in extra):
+        return extra
+    return None
+
+
+def _view_once_meta(msg: Message) -> Optional[dict]:
+    """The metadata of a view-once photo / video message, or None for any other message."""
+    meta = (_stored_extras(msg) or {}).get("metadata")
+    return meta if isinstance(meta, dict) and meta.get("view_once") else None
+
+
+@router.post("/api/messages/{message_id}/view-once/opened")
+async def view_once_opened(
+    message_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    The receiver opened a view-once photo / video (like WhatsApp's "1"): it can't be opened again,
+    by them or by the sender. Its file is deleted everywhere (R2, database, disk cache), the
+    message keeps only "opened", and the sender and the receiver's other devices are told right
+    away. Calling it again changes nothing.
+    """
+    msg = await db.get(Message, message_id)
+    if msg is None or msg.receiver_id not in set(id_forms(current_user.id, current_user.phone_number)):
+        raise HTTPException(status_code=404, detail="Message not found")
+    meta = _view_once_meta(msg)
+    if meta is None:
+        raise HTTPException(status_code=400, detail="This isn't a view-once message")
+    if meta.get("opened"):
+        return {"status": "success", "message_id": msg.id, "opened": True, "opened_at": meta.get("opened_at")}
+
+    media_url = meta.get("media_url") or meta.get("uri")
+    opened_at = datetime.now(timezone.utc).isoformat()
+    kept = {k: v for k, v in meta.items() if k not in ("media_url", "uri", "base64")}
+    msg.reply_to = json.dumps({**_stored_extras(msg), "metadata": {**kept, "opened": True, "opened_at": opened_at}})
+    await db.commit()
+
+    deleted = await media_store.delete_view_once_media(media_url, owner_id=msg.sender_id)
+    logger.info("View-once message %s opened (file deleted: %s)", msg.id, deleted)
+    frame = {
+        "type": "view_once_opened",
+        "data": {"message_id": msg.id, "sender_id": msg.sender_id, "receiver_id": msg.receiver_id, "opened_at": opened_at},
+    }
+    await manager.send_personal_message(msg.sender_id, frame)
+    await manager.send_to_my_devices(current_user.id, frame)
+    return {"status": "success", "message_id": msg.id, "opened": True, "opened_at": opened_at}

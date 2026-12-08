@@ -55,7 +55,13 @@ import user_routes  # noqa: E402
 import web_sessions  # noqa: E402
 from call_routes import cleanup_stale_call_sessions_loop  # noqa: E402
 from connection_manager import manager  # noqa: E402
-from core import DOCUMENT_UPLOAD_PATH, MAX_DOCUMENT_REQUEST_BYTES, MAX_REQUEST_BODY_BYTES  # noqa: E402
+from core import (  # noqa: E402
+    DOCUMENT_UPLOAD_PATH,
+    MAX_DOCUMENT_REQUEST_BYTES,
+    MAX_REQUEST_BODY_BYTES,
+    MAX_VIDEO_REQUEST_BYTES,
+    VIDEO_UPLOAD_PATH,
+)
 from database import async_session_factory, init_db  # noqa: E402
 from sync_service import prune_expired_change_logs  # noqa: E402
 
@@ -176,7 +182,7 @@ class BodySizeLimitMiddleware:
     def __init__(self, app, max_bytes: int, per_path: Optional[dict] = None):
         self.app = app
         self.max_bytes = max_bytes
-        self.per_path = per_path or {}  # path -> its own limit (document uploads: 20 MB files)
+        self.per_path = per_path or {}  # path -> its own limit (documents and videos: 100 MB files)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -221,7 +227,7 @@ class BodySizeLimitMiddleware:
 app.add_middleware(
     BodySizeLimitMiddleware,
     max_bytes=MAX_REQUEST_BODY_BYTES,
-    per_path={DOCUMENT_UPLOAD_PATH: MAX_DOCUMENT_REQUEST_BYTES},
+    per_path={DOCUMENT_UPLOAD_PATH: MAX_DOCUMENT_REQUEST_BYTES, VIDEO_UPLOAD_PATH: MAX_VIDEO_REQUEST_BYTES},
 )
 # Smaller API answers on slow networks (see ApiGZipMiddleware); inside CORS like the size limit
 app.add_middleware(ApiGZipMiddleware)

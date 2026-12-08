@@ -1,9 +1,11 @@
-"""Photo, voice-note and document uploads."""
+"""Photo, video, voice-note and document uploads."""
 
 import logging
+import os
+from typing import Optional
 
 
-from fastapi import Depends, File, HTTPException, Request, UploadFile
+from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
 
 from auth import (
     get_current_user,
@@ -14,10 +16,14 @@ import base64
 import media_store
 from core import (
     ALLOWED_IMAGE_EXTS,
+    ALLOWED_VIDEO_EXTS,
+    MAX_LARGE_FILE_LABEL,
     MAX_UPLOAD_BASE64_CHARS,
     MAX_DOCUMENT_BYTES,
     MAX_UPLOAD_BYTES,
+    MAX_VIDEO_BYTES,
     UPLOADS_PER_HOUR,
+    VIDEO_UPLOAD_PATH,
     enforce_rate_limit,
 )
 
@@ -34,6 +40,30 @@ _IMAGE_TYPE_EXTS = {
     "image/webp": "webp",
     "image/heic": "heic",
 }
+
+# Content types the video endpoint accepts, mapped to the extension it stores
+_VIDEO_TYPE_EXTS = {
+    "video/mp4": "mp4",
+    "video/quicktime": "mov",
+    "video/x-m4v": "m4v",
+    "video/3gpp": "3gp",
+    "video/webm": "webm",
+    "video/x-matroska": "mkv",
+}
+
+
+def _flag(value) -> bool:
+    """A form / JSON yes-no field: "1", "true", "yes", "on" or True."""
+    return value is True or str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _file_size(upload: UploadFile) -> int:
+    """Size of an uploaded file (it's already in a temporary file: nothing is read into memory)."""
+    f = upload.file
+    f.seek(0, os.SEEK_END)
+    size = f.tell()
+    f.seek(0)
+    return size
 
 
 def _is_multipart(request: Request) -> bool:
@@ -99,8 +129,10 @@ async def upload_image(request: Request, current_user: User = Depends(get_curren
                 raise HTTPException(status_code=400, detail="Unsupported image type")
             await enforce_rate_limit(f"upload:{current_user.id}", UPLOADS_PER_HOUR, 3600, "Too many uploads.")
             image_bytes = await _read_upload(upload, "Image is too large (max 10 MB)")
+            view_once = _flag(form.get("view_once"))
         else:
             payload = await _json_body(request)
+            view_once = _flag(payload.get("view_once"))
             image_base64 = payload.get("image_base64") or payload.get("base64") or payload.get("media_base64")
             file_ext = str(payload.get("ext") or "jpg").replace(".", "").lower()
 
@@ -129,7 +161,8 @@ async def upload_image(request: Request, current_user: User = Depends(get_curren
             image_bytes = base64.b64decode(image_base64)
             if len(image_bytes) > MAX_UPLOAD_BYTES:
                 raise HTTPException(status_code=413, detail="Image is too large (max 10 MB)")
-        file_id = media_store.new_name("photo", file_ext)
+        # View once: never cached, deleted as soon as the receiver has opened it (media_store)
+        file_id = media_store.new_name("photo", file_ext, view_once=view_once)
         media_url = await media_store.save_media("images", file_id, image_bytes, current_user.id)
         logger.info("Saved photo (%d bytes) as %s", len(image_bytes), file_id)
 
@@ -139,6 +172,7 @@ async def upload_image(request: Request, current_user: User = Depends(get_curren
             "url": media_url,
             "file_name": file_id,
             "size": len(image_bytes),
+            "view_once": view_once,
         }
     except HTTPException:
         raise
@@ -203,26 +237,20 @@ async def upload_audio(request: Request, current_user: User = Depends(get_curren
 @router.post("/api/upload/document")
 async def upload_document(file: UploadFile = File(...), current_user: User = Depends(get_current_user)):
     """
-    Any file (PDF, Word, Excel, zip, ...) up to 20 MB, sent as a normal file upload (multipart).
-    Returns its URL plus the name, size and type to show in the chat. Served as a download (see
-    media_store.headers_for), so a file can never run as a page of this site.
+    Any file (PDF, Word, PowerPoint, Excel, zip, ...) up to 100 MB, sent as a normal file upload
+    (multipart). Returns its URL plus the name, size and type to show in the chat. Served as a
+    download (see media_store.headers_for), so a file can never run as a page of this site.
     """
     await enforce_rate_limit(f"upload:{current_user.id}", UPLOADS_PER_HOUR, 3600, "Too many uploads.")
-    chunks, size = [], 0
-    while True:
-        chunk = await file.read(1024 * 1024)
-        if not chunk:
-            break
-        size += len(chunk)
-        if size > MAX_DOCUMENT_BYTES:
-            raise HTTPException(status_code=413, detail="Documents can be up to 20 MB")
-        chunks.append(chunk)
+    size = _file_size(file)
+    if size > MAX_DOCUMENT_BYTES:
+        raise HTTPException(status_code=413, detail=f"Documents can be up to {MAX_LARGE_FILE_LABEL}")
     if size == 0:
         raise HTTPException(status_code=400, detail="The file is empty")
     original = file.filename or "file"
     name = media_store.document_name(original)
     try:
-        media_url = await media_store.save_media("documents", name, b"".join(chunks), current_user.id)
+        media_url = await media_store.save_media_file("documents", name, file.file, size, current_user.id)
     except Exception as e:
         logger.error("Document upload failed: %s", e)
         raise HTTPException(status_code=500, detail="Document upload failed")
@@ -234,4 +262,46 @@ async def upload_document(file: UploadFile = File(...), current_user: User = Dep
         "file_name": (original.replace("\\", "/").rsplit("/", 1)[-1] or "file")[:200],
         "size": size,
         "mime_type": (file.content_type or "application/octet-stream")[:100],
+    }
+
+
+@router.post(VIDEO_UPLOAD_PATH)
+async def upload_video(
+    file: UploadFile = File(...),
+    view_once: Optional[str] = Form(None),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    A video (from the gallery or the camera) up to 100 MB, sent as a normal file upload
+    (multipart). Returns its URL. With view_once=1 it's stored as a view-once file: never cached,
+    and deleted as soon as the receiver has opened it.
+    """
+    await enforce_rate_limit(f"upload:{current_user.id}", UPLOADS_PER_HOUR, 3600, "Too many uploads.")
+    filename = file.filename or ""
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext not in ALLOWED_VIDEO_EXTS:
+        ext = _VIDEO_TYPE_EXTS.get((file.content_type or "").split(";")[0].strip().lower(), "")
+    if ext not in ALLOWED_VIDEO_EXTS:
+        raise HTTPException(status_code=400, detail="Unsupported video type")
+    size = _file_size(file)
+    if size > MAX_VIDEO_BYTES:
+        raise HTTPException(status_code=413, detail=f"Videos can be up to {MAX_LARGE_FILE_LABEL}")
+    if size == 0:
+        raise HTTPException(status_code=400, detail="The file is empty")
+    once = _flag(view_once)
+    name = media_store.new_name("video", ext, view_once=once)
+    try:
+        media_url = await media_store.save_media_file("videos", name, file.file, size, current_user.id)
+    except Exception as e:
+        logger.error("Video upload failed: %s", e)
+        raise HTTPException(status_code=500, detail="Video upload failed")
+    logger.info("Saved video (%d bytes) as %s", size, name)
+    return {
+        "status": "success",
+        "media_url": media_url,
+        "url": media_url,
+        "file_name": name,
+        "size": size,
+        "mime_type": media_store.media_type_for("videos", name),
+        "view_once": once,
     }

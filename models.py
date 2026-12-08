@@ -702,7 +702,7 @@ class MediaFile(Base):
     __tablename__ = "media_files"
 
     name: Mapped[str] = mapped_column(String(120), primary_key=True)  # e.g. photo_<random>.jpg
-    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # images | audio
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # images | videos | audio | documents
     content_type: Mapped[str] = mapped_column(String(64), nullable=False)
     size: Mapped[int] = mapped_column(Integer, nullable=False)
     data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)

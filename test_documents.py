@@ -1,4 +1,4 @@
-"""Sharing documents (any file up to 20 MB), like WhatsApp."""
+"""Sharing documents (any file: PDF, Word, PowerPoint, ... up to 100 MB), like WhatsApp."""
 
 import pytest
 from fastapi.testclient import TestClient
@@ -61,13 +61,26 @@ def test_other_files_download_and_never_run_as_a_page(client, auth):
     assert docx.json()["media_url"].endswith("_Report_final.docx")
 
 
-def test_exactly_20_mb_is_fine_and_more_is_refused(client, auth):
-    ok = _upload(client, auth, "big.zip", b"z" * MAX_DOCUMENT_BYTES)
+def test_documents_can_be_up_to_100_mb(client, auth):
+    assert MAX_DOCUMENT_BYTES == 100 * 1024 * 1024
+    # Over the old 20 MB limit: fine now, and stored whole
+    data = b"p" * (25 * 1024 * 1024)
+    ok = _upload(client, auth, "Lecture slides.pptx", data, "application/vnd.ms-powerpoint")
     assert ok.status_code == 200, ok.text
-    assert ok.json()["size"] == MAX_DOCUMENT_BYTES
-    too_big = _upload(client, auth, "bigger.zip", b"z" * (MAX_DOCUMENT_BYTES + 1))
+    assert ok.json()["size"] == len(data)
+    assert client.get(ok.json()["media_url"]).content == data
+
+
+def test_exactly_the_limit_is_fine_and_more_is_refused(client, auth, monkeypatch):
+    # The same check at a small size (a real 100 MB file would make the test slow)
+    import upload_routes
+    monkeypatch.setattr(upload_routes, "MAX_DOCUMENT_BYTES", 4096)
+    ok = _upload(client, auth, "big.zip", b"z" * 4096)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["size"] == 4096
+    too_big = _upload(client, auth, "bigger.zip", b"z" * 4097)
     assert too_big.status_code == 413
-    assert "20 MB" in too_big.json()["detail"]
+    assert "100 MB" in too_big.json()["detail"]
 
 
 def test_empty_files_and_strangers_are_refused(client, auth):
