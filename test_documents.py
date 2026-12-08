@@ -1,10 +1,10 @@
-"""Sharing documents (any file: PDF, Word, PowerPoint, ... up to 100 MB), like WhatsApp."""
+"""Sharing documents (any file: PDF, Word, PowerPoint, ... up to 50 MB), like WhatsApp."""
 
 import pytest
 from fastapi.testclient import TestClient
 
 from auth import create_access_token
-from core import MAX_DOCUMENT_BYTES
+from core import MAX_DOCUMENT_BYTES, MAX_VIDEO_BYTES
 from database import async_session_factory, init_db
 from models import User
 
@@ -61,8 +61,10 @@ def test_other_files_download_and_never_run_as_a_page(client, auth):
     assert docx.json()["media_url"].endswith("_Report_final.docx")
 
 
-def test_documents_can_be_up_to_100_mb(client, auth):
-    assert MAX_DOCUMENT_BYTES == 100 * 1024 * 1024
+def test_documents_can_be_up_to_50_mb(client, auth):
+    # Documents: 50 MB. Videos have their own, bigger limit (100 MB, test_view_once_and_video.py)
+    assert MAX_DOCUMENT_BYTES == 50 * 1024 * 1024
+    assert MAX_VIDEO_BYTES == 100 * 1024 * 1024
     # Over the old 20 MB limit: fine now, and stored whole
     data = b"p" * (25 * 1024 * 1024)
     ok = _upload(client, auth, "Lecture slides.pptx", data, "application/vnd.ms-powerpoint")
@@ -72,7 +74,7 @@ def test_documents_can_be_up_to_100_mb(client, auth):
 
 
 def test_exactly_the_limit_is_fine_and_more_is_refused(client, auth, monkeypatch):
-    # The same check at a small size (a real 100 MB file would make the test slow)
+    # The same check at a small size (a real 50 MB file would make the test slow)
     import upload_routes
     monkeypatch.setattr(upload_routes, "MAX_DOCUMENT_BYTES", 4096)
     ok = _upload(client, auth, "big.zip", b"z" * 4096)
@@ -80,7 +82,7 @@ def test_exactly_the_limit_is_fine_and_more_is_refused(client, auth, monkeypatch
     assert ok.json()["size"] == 4096
     too_big = _upload(client, auth, "bigger.zip", b"z" * 4097)
     assert too_big.status_code == 413
-    assert "100 MB" in too_big.json()["detail"]
+    assert too_big.json()["detail"] == "Documents can be up to 50 MB"
 
 
 def test_empty_files_and_strangers_are_refused(client, auth):

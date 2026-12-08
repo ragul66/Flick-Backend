@@ -182,7 +182,7 @@ class BodySizeLimitMiddleware:
     def __init__(self, app, max_bytes: int, per_path: Optional[dict] = None):
         self.app = app
         self.max_bytes = max_bytes
-        self.per_path = per_path or {}  # path -> its own limit (documents and videos: 100 MB files)
+        self.per_path = per_path or {}  # path -> its own limit (documents: 50 MB files, videos: 100 MB)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":

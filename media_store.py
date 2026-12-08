@@ -303,7 +303,7 @@ async def save_media(kind: str, name: str, data: bytes, owner_id: Optional[str])
 
 async def save_media_file(kind: str, name: str, fileobj: BinaryIO, size: int, owner_id: Optional[str]) -> str:
     """
-    Like save_media, for big files (videos, documents up to 100 MB) that the upload left in a file
+    Like save_media, for big files (videos up to 100 MB, documents up to 50 MB) that the upload left in a file
     on disk: R2 gets it in parts, so the whole file is never in memory (except when R2 isn't set
     up, or failed: then the database keeps it, as for every other upload). Returns its path.
     """

@@ -17,11 +17,12 @@ import media_store
 from core import (
     ALLOWED_IMAGE_EXTS,
     ALLOWED_VIDEO_EXTS,
-    MAX_LARGE_FILE_LABEL,
+    MAX_DOCUMENT_LABEL,
     MAX_UPLOAD_BASE64_CHARS,
     MAX_DOCUMENT_BYTES,
     MAX_UPLOAD_BYTES,
     MAX_VIDEO_BYTES,
+    MAX_VIDEO_LABEL,
     UPLOADS_PER_HOUR,
     VIDEO_UPLOAD_PATH,
     enforce_rate_limit,
@@ -237,14 +238,14 @@ async def upload_audio(request: Request, current_user: User = Depends(get_curren
 @router.post("/api/upload/document")
 async def upload_document(file: UploadFile = File(...), current_user: User = Depends(get_current_user)):
     """
-    Any file (PDF, Word, PowerPoint, Excel, zip, ...) up to 100 MB, sent as a normal file upload
+    Any file (PDF, Word, PowerPoint, Excel, zip, ...) up to 50 MB, sent as a normal file upload
     (multipart). Returns its URL plus the name, size and type to show in the chat. Served as a
     download (see media_store.headers_for), so a file can never run as a page of this site.
     """
     await enforce_rate_limit(f"upload:{current_user.id}", UPLOADS_PER_HOUR, 3600, "Too many uploads.")
     size = _file_size(file)
     if size > MAX_DOCUMENT_BYTES:
-        raise HTTPException(status_code=413, detail=f"Documents can be up to {MAX_LARGE_FILE_LABEL}")
+        raise HTTPException(status_code=413, detail=f"Documents can be up to {MAX_DOCUMENT_LABEL}")
     if size == 0:
         raise HTTPException(status_code=400, detail="The file is empty")
     original = file.filename or "file"
@@ -285,7 +286,7 @@ async def upload_video(
         raise HTTPException(status_code=400, detail="Unsupported video type")
     size = _file_size(file)
     if size > MAX_VIDEO_BYTES:
-        raise HTTPException(status_code=413, detail=f"Videos can be up to {MAX_LARGE_FILE_LABEL}")
+        raise HTTPException(status_code=413, detail=f"Videos can be up to {MAX_VIDEO_LABEL}")
     if size == 0:
         raise HTTPException(status_code=400, detail="The file is empty")
     once = _flag(view_once)
