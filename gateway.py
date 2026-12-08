@@ -18,6 +18,7 @@ from database import async_session_factory
 from models import Message, User
 from sync_service import (
     record_conversation_change,
+    record_ticks_changed,
 )
 import blocks
 import devices
@@ -322,6 +323,9 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str):
                                 await db.commit()
                             except Exception as sync_err:
                                 logger.warning("Failed to record conversation change for mark_read: %s", sync_err)
+                            # The sender's chat list: read ticks (or still two grey ones, when
+                            # receipts are off: see sync_service.last_message_ticks)
+                            await record_ticks_changed(db, [sender.id if sender else sender_id], user_id)
 
                             if web_sid:
                                 # Read on Flick Web: remove the chat's notification from the phone

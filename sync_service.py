@@ -155,6 +155,43 @@ async def build_conversation_snapshot(
     return snap
 
 
+def last_message_ticks(msg: Optional[Message], my_ids) -> Tuple[bool, Optional[str]]:
+    """
+    Whether a chat's last message is mine, and its ticks as I may see them: "sent", "delivered"
+    or "read". Read while read receipts were off (for either of us) stays "delivered", the same
+    as inside the chat (message_routes.get_messages).
+    """
+    if msg is None or msg.sender_id not in my_ids:
+        return False, None
+    status = str(getattr(msg.status, "value", msg.status) or "SENT").upper()
+    if status == "READ" and msg.receipt_hidden:
+        status = "DELIVERED"
+    return True, status.lower() if status in ("SENT", "DELIVERED", "READ") else "sent"
+
+
+async def record_ticks_changed(db: AsyncSession, sender_ids, reader_id: str) -> None:
+    """
+    Messages from these senders reached / were read by `reader_id`: the ticks on the senders'
+    chat-list rows changed. Delta sync sends rows as they were stored at the last change, so
+    without this a sender's list would keep one grey tick until something else changed.
+    `reader_id` must be an account id (a row for an unknown peer would be recorded as deleted).
+    Never fails the delivery or read itself.
+    """
+    senders = [s for s in dict.fromkeys(sender_ids or []) if s and s != reader_id]
+    if not senders or not reader_id:
+        return
+    try:
+        for sender_id in senders:
+            await record_conversation_change(db, user_id=sender_id, peer_id=reader_id, action="updated")
+        await db.commit()
+    except Exception as e:
+        logger.warning("Failed to record ticks change for readers of %s: %s", reader_id, e)
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+
+
 async def _build_snapshot(db: AsyncSession, user_id: str, peer_id: str, version: int = 0) -> Optional[dict]:
     if is_group_id(peer_id):
         return await build_group_snapshot(db, user_id, peer_id, version=version)
@@ -197,6 +234,7 @@ async def _build_snapshot(db: AsyncSession, user_id: str, peer_id: str, version:
     )
     unread_res = await db.execute(unread_stmt)
     unread_count = unread_res.scalar_one() or 0
+    last_from_me, last_status = last_message_ticks(latest_msg, cur_ids)
 
     initials = (
         "".join([part[0] for part in peer.username.split()[:2]]).upper()
@@ -215,6 +253,10 @@ async def _build_snapshot(db: AsyncSession, user_id: str, peer_id: str, version:
         "online": False,  # Client maintains in-memory presence over WebSocket
         "last_message": latest_msg.content if latest_msg else (peer.quote or "Tap to start conversation"),
         "time": iso_utc(latest_msg.timestamp) if latest_msg and latest_msg.timestamp else "",
+        # Ticks in front of the preview when the last message is mine (like WhatsApp)
+        "last_message_id": latest_msg.id if latest_msg else None,
+        "last_from_me": last_from_me,
+        "last_status": last_status,
         "unread": unread_count,
         "last_seen": None,
         "version": version,

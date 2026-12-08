@@ -30,7 +30,7 @@ import blocks
 import devices
 import groups
 from schemas import MAX_MESSAGE_CHARS
-from sync_service import OLD_AGENT_ID, record_conversation_change
+from sync_service import OLD_AGENT_ID, record_conversation_change, record_ticks_changed
 
 logger = logging.getLogger("Main")
 
@@ -87,6 +87,8 @@ async def flush_offline_messages(user_id: str) -> None:
             .values(status="DELIVERED", delivered_at=now)
         )
         await db.commit()
+        # Their chat lists show two ticks now
+        await record_ticks_changed(db, [m.sender_id for m in pending_messages], user_id)
 
         # 3. Notify senders of delivery
         for msg in pending_messages:
@@ -486,6 +488,8 @@ async def mark_messages_delivered(user_id: str, message_ids: list) -> int:
             .values(status=MessageStatus.DELIVERED, delivered_at=now)
         )
         await db.commit()
+        # Their chat lists show two ticks now
+        await record_ticks_changed(db, [r.sender_id for r in rows], user_id)
     for r in rows:
         await manager.send_personal_message(r.sender_id, {
             "type": "ack_delivered",

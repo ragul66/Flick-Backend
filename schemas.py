@@ -96,6 +96,10 @@ class ChatContactItem(BaseModel):
     online: bool = False
     last_message: Optional[str] = None
     time: Optional[str] = None
+    # 1:1 chats: the last message's id, whether I sent it, and then its ticks (sent / delivered / read)
+    last_message_id: Optional[str] = None
+    last_from_me: bool = False
+    last_status: Optional[str] = None
     unread: int = 0
     last_seen: Optional[str] = None
     version: Optional[int] = None
