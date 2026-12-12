@@ -1,7 +1,10 @@
-"""Photo, video, voice-note and document uploads."""
+"""Photo, video, voice-note and document uploads, and videos made into moving stickers."""
 
+import asyncio
 import logging
 import os
+import shutil
+import tempfile
 from typing import Optional
 
 
@@ -14,6 +17,7 @@ from models import User
 from fastapi import APIRouter
 import base64
 import media_store
+import sticker_video
 from core import (
     ALLOWED_IMAGE_EXTS,
     ALLOWED_VIDEO_EXTS,
@@ -23,6 +27,7 @@ from core import (
     MAX_UPLOAD_BYTES,
     MAX_VIDEO_BYTES,
     MAX_VIDEO_LABEL,
+    STICKER_VIDEO_UPLOAD_PATH,
     UPLOADS_PER_HOUR,
     VIDEO_UPLOAD_PATH,
     enforce_rate_limit,
@@ -305,4 +310,62 @@ async def upload_video(
         "size": size,
         "mime_type": media_store.media_type_for("videos", name),
         "view_once": once,
+    }
+
+
+def _copy_to_disk(upload: UploadFile, ext: str) -> str:
+    """The upload as a file of its own on disk, for ffmpeg (an upload's temporary file has no usable path)."""
+    with tempfile.NamedTemporaryFile(prefix="flick-clip-", suffix=f".{ext}", delete=False) as tmp:
+        upload.file.seek(0)
+        shutil.copyfileobj(upload.file, tmp)
+        return tmp.name
+
+
+@router.post(STICKER_VIDEO_UPLOAD_PATH)
+async def upload_sticker_video(file: UploadFile = File(...), current_user: User = Depends(get_current_user)):
+    """
+    A short video made into a moving sticker: its first seconds become a looping GIF, without sound
+    (sticker_video.py). Sent like a video (multipart, up to 100 MB). Returns the GIF's URL, which
+    is then used like any picture sticker.
+    """
+    await enforce_rate_limit(f"upload:{current_user.id}", UPLOADS_PER_HOUR, 3600, "Too many uploads.")
+    filename = file.filename or ""
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext not in ALLOWED_VIDEO_EXTS:
+        ext = _VIDEO_TYPE_EXTS.get((file.content_type or "").split(";")[0].strip().lower(), "")
+    if ext not in ALLOWED_VIDEO_EXTS:
+        raise HTTPException(status_code=400, detail="Choose a video to make a moving sticker")
+    size = _file_size(file)
+    if size > MAX_VIDEO_BYTES:
+        raise HTTPException(status_code=413, detail=f"Videos can be up to {MAX_VIDEO_LABEL}")
+    if size == 0:
+        raise HTTPException(status_code=400, detail="The file is empty")
+    if not sticker_video.ffmpeg_path():
+        raise HTTPException(status_code=503, detail="Stickers from videos aren’t available right now.")
+
+    clip = await asyncio.to_thread(_copy_to_disk, file, ext)
+    try:
+        gif = await sticker_video.clip_to_gif(clip)
+    except sticker_video.StickerVideoError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    finally:
+        try:
+            os.unlink(clip)
+        except OSError:
+            pass
+
+    name = media_store.new_name("sticker", "gif")
+    try:
+        media_url = await media_store.save_media("images", name, gif, current_user.id)
+    except Exception as e:
+        logger.error("Sticker upload failed: %s", e)
+        raise HTTPException(status_code=500, detail="Sticker upload failed")
+    logger.info("Made a moving sticker (%d-byte clip, %d-byte GIF) as %s", size, len(gif), name)
+    return {
+        "status": "success",
+        "media_url": media_url,
+        "url": media_url,
+        "file_name": name,
+        "size": len(gif),
+        "seconds": sticker_video.STICKER_CLIP_SECONDS,
     }

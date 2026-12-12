@@ -67,6 +67,8 @@ MAX_DOCUMENT_REQUEST_BYTES = MAX_DOCUMENT_BYTES + 512 * 1024
 MAX_VIDEO_BYTES = 100 * 1024 * 1024
 VIDEO_UPLOAD_PATH = "/api/upload/video"
 MAX_VIDEO_REQUEST_BYTES = MAX_VIDEO_BYTES + 512 * 1024
+# A short video made into a moving sticker (sticker_video.py): sent like a video, same size limit
+STICKER_VIDEO_UPLOAD_PATH = "/api/upload/sticker-video"
 ALLOWED_VIDEO_EXTS = {"mp4", "mov", "m4v", "3gp", "webm", "mkv"}
 # Shown in "too large" answers
 MAX_DOCUMENT_LABEL = "50 MB"

@@ -60,6 +60,7 @@ from core import (  # noqa: E402
     MAX_DOCUMENT_REQUEST_BYTES,
     MAX_REQUEST_BODY_BYTES,
     MAX_VIDEO_REQUEST_BYTES,
+    STICKER_VIDEO_UPLOAD_PATH,
     VIDEO_UPLOAD_PATH,
 )
 from database import async_session_factory, init_db  # noqa: E402
@@ -227,7 +228,11 @@ class BodySizeLimitMiddleware:
 app.add_middleware(
     BodySizeLimitMiddleware,
     max_bytes=MAX_REQUEST_BODY_BYTES,
-    per_path={DOCUMENT_UPLOAD_PATH: MAX_DOCUMENT_REQUEST_BYTES, VIDEO_UPLOAD_PATH: MAX_VIDEO_REQUEST_BYTES},
+    per_path={
+        DOCUMENT_UPLOAD_PATH: MAX_DOCUMENT_REQUEST_BYTES,
+        VIDEO_UPLOAD_PATH: MAX_VIDEO_REQUEST_BYTES,
+        STICKER_VIDEO_UPLOAD_PATH: MAX_VIDEO_REQUEST_BYTES,
+    },
 )
 # Smaller API answers on slow networks (see ApiGZipMiddleware); inside CORS like the size limit
 app.add_middleware(ApiGZipMiddleware)
